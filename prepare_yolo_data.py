@@ -75,8 +75,8 @@ def parse_args():
                         help='Where to save the reproducible dataset-info JSON (raw input only)')
     parser.add_argument('--resume', action='store_true',
                         help='Resume a partially prepared canonical raw dataset')
-    parser.add_argument('--crop-size', type=int, default=1024,
-                        help='Size to crop images (default: 1024)')
+    parser.add_argument('--crop-size', type=int, default=None,
+                        help='Explicit notebook crop/pad size; raw inputs keep the full frame by default')
     parser.add_argument('--aug-count', type=int, default=5,
                         help='Number of augmented images to generate per input image')
     parser.add_argument('--val-split', type=float, default=0.1,
@@ -96,7 +96,12 @@ def parse_args():
     parser.add_argument('--verbose', action='store_true',
                         help='Enable verbose output with visualizations')
     
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.crop_size is not None and args.crop_size < 1:
+        parser.error('--crop-size must be positive')
+    if args.file_format != 'raw' and args.crop_size is None:
+        args.crop_size = 1024  # Legacy direct-format/offline-augmentation path.
+    return args
 
 def create_directory_structure(output_dir, resume=False):
     """Create the directory structure for the dataset"""
@@ -193,7 +198,7 @@ def top_left_crop_or_pad(image, size=1024):
         output[:cropped.shape[0], :cropped.shape[1], :] = cropped
     return output
 
-def split_mask(mask, crop=1024, num_classes=len(CLASS_NAMES)):
+def split_mask(mask, crop=None, num_classes=len(CLASS_NAMES)):
     """Split an encoded mask with the notebook's seven-bin logic.
 
     Class ``i`` is exactly ``i * 1000 <= value < (i + 1) * 1000``. Zeros in
@@ -241,8 +246,8 @@ def output_contours(m, cl, verbose=False):
             
         coords = []
         for i in range(0, c.shape[0]):
-            coords.append((float(c[i][1]) / m.shape[0]))
-            coords.append((float(c[i][0]) / m.shape[1]))
+            coords.append((float(c[i][1]) / m.shape[1]))
+            coords.append((float(c[i][0]) / m.shape[0]))
         
         line = f"{cl} " + " ".join([str(coord) for coord in coords]) + "\n"
         lines.append(line)
@@ -756,24 +761,23 @@ def process_canonical_raw_files(args):
             )
             if complete_elsewhere:
                 continue
-        # Match the notebook exactly: center crop/pad RGB and its HDF5 mask
-        # together before contour extraction. Rewriting is intentional so a
-        # resumed legacy output cannot retain full-frame images or collapsed
-        # three-class labels.
+        # Preserve native XY geometry unless a notebook crop was explicitly requested.
         with Image.open(record.sources['png']) as source_image:
             rgb = np.asarray(source_image.convert('RGB'))
         mask = load_annotation_mask(record.annotation_path, record.sample_id) if record.annotation_path else None
         if mask is not None and mask.shape != rgb.shape[:2]:
             raise ValueError(f'Image/mask dimensions differ for {record.sample_id}: {rgb.shape[:2]} versus {mask.shape}')
         crop_or_pad = center_crop_or_pad if record.source_format == 'czi' else top_left_crop_or_pad
-        rgb = crop_or_pad(rgb, size=args.crop_size)
+        if args.crop_size is not None:
+            rgb = crop_or_pad(rgb, size=args.crop_size)
+            if mask is not None:
+                mask = crop_or_pad(mask, size=args.crop_size)
         Image.fromarray(rgb).save(output_image)
         if record.annotation_path:
             if not mask.any():
                 logger.warning("Empty annotation frame for %s", record.annotation_path)
                 open(output_label, 'w').close()
             else:
-                mask = crop_or_pad(mask, size=args.crop_size)
                 if record.source_format == 'czi':
                     override_key = f"{record.magnification}/{_FRAME_SUFFIX_RE.sub('', record.sample_id)}"
                     if override_key in orientation_overrides:
@@ -938,6 +942,18 @@ def main():
     """Main function to prepare data for YOLO training"""
     args = parse_args()
     validate_split_arguments(args)
+    preprocessing = {'crop_size': args.crop_size, 'spatial_downsampling': False,
+                     'png_channels': ['bf', 'gfp', 'rfp'], 'png_dtype': 'uint8',
+                     'polygon_normalization': 'x/width,y/height',
+                     'normalization': 'per-channel percentile 1-99 for non-uint8 sources'}
+    policy = Path(args.output_dir) / 'preprocessing.json'
+    if args.file_format == 'raw' and args.resume:
+        if policy.exists():
+            if json.loads(policy.read_text()) != preprocessing:
+                raise ValueError('Cannot resume with a changed preprocessing policy; choose a new dataset name')
+        elif any(next((Path(args.output_dir)/split/'images').glob('*.png'), None)
+                 for split in ('train','val','test')):
+            raise ValueError('Legacy output has no preprocessing policy; choose a new dataset name')
     
     # Set random seed for reproducibility
     random.seed(args.random_seed)
@@ -945,6 +961,9 @@ def main():
     
     # Create directory structure
     create_directory_structure(args.output_dir, resume=args.resume)
+    if args.file_format == 'raw':
+        from annotation_cycle import atomic_text
+        atomic_text(policy, json.dumps(preprocessing, indent=2)+'\n')
     
     # Process files based on format
     if args.file_format == 'tiff':
@@ -989,6 +1008,7 @@ def main():
                 "orientation_overrides": args.orientation_overrides,
             },
             annotation_classes={class_id: name for class_id, name in enumerate(CLASS_NAMES)},
+            preprocessing=preprocessing,
         )
         logger.info("Saved dataset info at %s", info_path)
     

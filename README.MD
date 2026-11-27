@@ -43,6 +43,7 @@ and fresh retraining. Every guide below links back here and to related steps.
 | Dataset-info JSON creation and builder examples | [Dataset builder CLI](DATASET_BUILDER_CLI.md) |
 | Data-disk storage, local symlinks and checkout portability | [Storage layout](STORAGE_LAYOUT.md) |
 | Training, convergence, CV, dropout sweeps, evaluation and inference | [Training CLI](TRAINING_CLI.md) |
+| Native image resolution, crop audit and explicit downsampling | [Full-field resolution](IMAGE_RESOLUTION.md) |
 | Complete annotation → browser QC → retraining cycle | [Annotation lifecycle](ANNOTATION_LIFECYCLE.md) |
 | Adding acquisitions and preserving corrected labels | [Iterative training workflow](ITERATIVE_TRAINING_WORKFLOW.md) |
 | Biological annotation rules awaiting lab approval | [Review rubric](ANNOTATION_REVIEW_RUBRIC.md) |
@@ -58,7 +59,122 @@ The model reports include historical experiments, not interchangeable current
 benchmarks. Check their dataset/protocol dates and the
 [gap register](ANNOTATION_CYCLE_GAPS.md) before interpreting a result.
 
+### Full-frame training by default
+
+New canonical datasets retain the complete image rather than a 1024² crop.
+Training/evaluation automatically choose a sufficient input size (2208 for the
+current mixed set). A smaller `--img-size` requires explicit `--downsample`;
+`--crop-size 1024` at build time is an optional legacy crop, not downsampling.
+New defaults also disable crop/resampling augmentations; opt in with
+`--spatial-augmentation` or `--zoom-augmentation`. PNGs still use normalized
+8-bit RGB, so native spatial resolution is not preservation of all raw intensities.
+See [the resolution audit and commands](IMAGE_RESOLUTION.md) before rebuilding:
+old cropped files cannot recover missing pixels, and compiled human corrections
+must not be discarded. Use fresh outputs and inspect full-field masks.
+
+### Choose resolution and classification loss
+
+The best configuration has **not yet been established**. Compare all four
+combinations below on the same full-frame, version-2 dataset. Here “cross
+entropy” means YOLO's sigmoid **binary cross entropy (BCE)** classification
+loss. Focal changes classification only; box and mask objectives are unchanged.
+
+| Input resolution | BCE baseline | Focal classification |
+| --- | --- | --- |
+| Full spatial resolution, automatic size | Native/BCE | Native/focal |
+| Full field downsampled to 1024px | 1024/BCE | 1024/focal |
+
+Use these two matched analyses after activating the environment. Together they
+train **40 fresh models**: 10 acquisition-grouped holdouts × 2 resolutions ×
+2 losses. Budget GPU time/disk first; these can be multi-day jobs. Output paths
+must be new. Replace the manifest with your reviewed full-frame dataset if needed.
+
+```bash
+mamba activate yeast_fusion_segmenter
+
+# Native resolution: automatic 2208px canvas for this dataset; BCE and focal.
+CUDA_VISIBLE_DEVICES=0 python train_yolo.py \
+  --dataset data/dataset_info/all_images_native_20261127.json \
+  --cross-validate --compare-focal --cv-runs 10 --cv-val-fraction 0.2 \
+  --focal-gamma 2 --model yolov8s-seg.pt --batch-size 1 --workers 2 \
+  --mask-ratio 1 --seed 42 --device 0 \
+  --cv-output data/derived/select_native_v1
+
+# Same full fields, annotations, splits and seeds; smaller training inputs.
+CUDA_VISIBLE_DEVICES=0 python train_yolo.py \
+  --dataset data/dataset_info/all_images_native_20261127.json \
+  --cross-validate --compare-focal --cv-runs 10 --cv-val-fraction 0.2 \
+  --focal-gamma 2 --model yolov8s-seg.pt --batch-size 1 --workers 2 \
+  --downsample --img-size 1024 --mask-ratio 1 --seed 42 --device 0 \
+  --cv-output data/derived/select_1024_v1
+```
+
+Do not use the old 1024px **cropped** dataset as the downsampled arm: cropping
+changes the field of view and labelled objects. Keep the pretrained checkpoint,
+batch size, mask ratio, augmentation, optimizer and convergence controls fixed.
+Both commands retain default flips/HSV jitter and disable spatial resampling
+augmentation. If testing that augmentation too, enable it identically in both
+commands and use new outputs. Verify matching acquisition memberships/seeds in
+the two `plan.json` files and identical source image/label hashes. This CV mode
+is repeated grouped holdout, not ten-fold or nested CV.
+
+Choose and record the decision rule **before inspecting results**:
+
+1. Use validation mask AP50–95 as the primary segmentation criterion, with
+   per-class AP/recall and required minority-phenotype recall as safeguards.
+   Define acceptable accuracy/runtime tradeoffs for the intended experiment.
+2. Read each output's `report.md`, `bce/summary.json`, `focal/summary.json` and
+   per-arm `class_support.csv`. The root `per_class_effects.csv` and
+   `focal_effect.png` compare focal minus BCE **within that resolution**.
+   Across resolutions, compare matching run IDs/seeds and validation metrics
+   in `run-XX/{bce,focal}/evaluation/val/checkpoint/protocol_metrics.json`;
+   there is no automatic combined four-way ranking/report.
+3. Compare paired validation changes across the same evaluable runs/classes,
+   reporting mean, sample SD, valid-pair count and convergence status. Missing
+   evaluation classes stay NA; real zero scores remain zero. Separate classes
+   unseen in training. SD describes run variability, not a confidence interval;
+   overlapping holdouts are not independent biological replicates. Neither
+   overlapping error bars nor a single best seed establish equivalence/a winner.
+4. Check time and memory on the same GPU alongside accuracy. Prefer a cheaper
+   configuration when it meets the predeclared practical tolerance and minority
+   requirements. Do not rank objectives by raw training/validation loss: focal
+   changes its scale. Inspect `convergence.json`; capped runs need an explicit
+   qualification or a new study with adequate common training budgets.
+
+Start with gamma 2 and no alpha balancing; these are defaults, not proven
+optimal values. `--focal-alpha` optionally accepts one or seven values in fixed
+class order; omitting it is neutral, whereas alpha 0.5 scales classification
+loss. Tune gamma/alpha only on validation with matched splits and a separately
+budgeted, recorded search. Never estimate weights from validation/test labels.
+The current native dataset has only five `dip` training instances and no `dip`
+in the frozen validation/test fields; focal cannot establish test improvement
+for that phenotype or create missing biological examples.
+
+The CLI currently computes **test metrics for every CV candidate**. Keep those
+scores out of parameter selection, stopping and scheduling; inspect them only
+after locking the configuration. The existing CZI test field has already been
+examined repeatedly, so its results are exploratory. A new independent,
+acquisition-level test cohort is needed for a confirmatory generalization claim.
+
+After selection, train a fresh stock-initialized model on the original complete
+training split using the chosen settings and a new output name. Keep the original
+validation split for scheduling/checkpoint selection and the frozen test out of
+training; do not deploy the luckiest CV fold. Evaluate the final checkpoint with
+`--evaluate --annotated-only --eval-split test`, matching its resolution flags.
+Focal-trained weights need no `--focal-loss` flag for evaluation/inference.
+See [loss parameters and reports](TRAINING_CLI.md#focal-classification-and-paired-cv),
+[evaluation commands](TRAINING_CLI.md#train-or-evaluate-only-annotated-images)
+and [agent execution rules](AGENTS.md#parameter-selection-resolution-and-loss).
+
 ### Run cross-validation or a separate dropout analysis
+
+For an optional focal classification objective and matched BCE/focal CV, use
+`--cross-validate --compare-focal --focal-gamma 2`. The default comparison is
+10 splits × 2 arms = **20 fresh models**, not ten. Per-class effects exclude
+folds with no evaluation examples and report their valid-pair counts; classes
+unseen in training are shown separately. See
+[focal loss and missing-class reporting](TRAINING_CLI.md#focal-classification-and-paired-cv).
+For a single focal run, add `--focal-loss`; BCE remains the default.
 
 Activate `mamba activate yeast_fusion_segmenter` and use a validated version-2
 training/compiled dataset, not a candidate-review manifest. These are separate

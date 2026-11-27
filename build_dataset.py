@@ -41,7 +41,8 @@ def parse_args(argv=None):
                         help='Comma-separated source sample IDs to quarantine')
     parser.add_argument('--orientation-overrides', default=None,
                         help='Human-approved CZI orientation JSON')
-    parser.add_argument('--crop-size', type=int, default=1024)
+    parser.add_argument('--crop-size', type=int, default=None,
+                        help='Optional notebook crop/pad; default keeps the complete native frame')
     parser.add_argument('--resume', action='store_true',
                         help='Resume a partial build; never re-split a finalized dataset')
     parser.add_argument('--replace', action='store_true',
@@ -60,8 +61,9 @@ def build_prepare_argv(args):
         '--val-split', str(args.val_split), '--test-split', str(args.test_split),
         '--random-seed', str(args.random_seed), '--val-samples', args.val_samples,
         '--test-samples', args.test_samples, '--exclude-samples', args.exclude_samples,
-        '--crop-size', str(args.crop_size),
     ]
+    if args.crop_size is not None:
+        command.extend(('--crop-size', str(args.crop_size)))
     if args.orientation_overrides:
         command.extend(('--orientation-overrides', args.orientation_overrides))
     if args.resume:
@@ -76,6 +78,8 @@ def validate(args, output_dir, info_path):
         raise ValueError(f'Raw root does not exist: {args.raw_root}')
     if args.val_split < 0 or args.test_split < 0 or args.val_split + args.test_split >= 1:
         raise ValueError('--val-split and --test-split must be non-negative and sum to less than 1')
+    if args.crop_size is not None and args.crop_size < 1:
+        raise ValueError('--crop-size must be positive')
     if args.resume and args.replace:
         raise ValueError('Use either --resume or --replace, not both')
     if output_dir.exists() and not (args.resume or args.replace):

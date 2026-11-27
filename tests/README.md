@@ -250,6 +250,21 @@ python annotate_images.py --config annotate_images_config.yaml --confidence 0.7
 
 ## Training analysis checks
 
+`test_focal_loss.py` verifies gamma-0 BCE value/gradient parity, unchanged soft
+targets and elementwise reduction, scalar/seven-class alpha, finite extreme-logit
+gradients, and paired missing-class/seen-versus-unseen-training denominators.
+See [the focal CV guide](../TRAINING_CLI.md#focal-classification-and-paired-cv).
+
+`test_native_resolution.py` checks full-field edge annotations beyond the old
+1024 crop, rectangular X/width and Y/height normalization, immutable raw masks,
+explicit legacy cropping, resume-policy guards, automatic resolution and
+downsampling permission. See [the resolution audit](../IMAGE_RESOLUTION.md).
+`test_segmentation_loss.py` checks that bounded mask-loss chunks reproduce
+stock values and gradients, retain empty-image gradient paths, and do not
+serialize custom training helpers into inference checkpoints. The older
+Fiji/CUDA/browser smoke runner explicitly opts into its historical 1024 crop,
+320 input and mask-ratio 4; it is not a native-resolution benchmark.
+
 `python tests/run_tests.py` includes grouped CV split/contract/approval checks,
 validation-loss plateau reduction and convergence checks, dropout training/eval
 and checkpoint serialization checks, paired-delta arithmetic, and report plots.
@@ -265,9 +280,12 @@ YFS_RUN_TRAINING_SMOKE=1 python -m unittest \
   tests.test_training_analysis_smoke.TestTrainingAnalysisSmoke
 ```
 
-This runs two short CPU CV runs and two dropout rates × two repeats, with two
+This runs two paired BCE/focal CPU CV splits (four models) and two dropout
+rates × two repeats (four more), with two
 epochs per run at 64px, then checks validation/test reports and plots. It
 requires the local `yolov8n-seg.pt` pretrained base (or its normal download).
+One synthetic `dip` acquisition is held out in one split and retained for
+training in the other, exercising absent-evaluation and unseen-training cases.
 It uses temporary files and is neither a convergence benchmark nor evidence
 of biological accuracy, human approval or CUDA performance. It is skipped in
 the ordinary suite. Full scientific analysis examples are in the README and

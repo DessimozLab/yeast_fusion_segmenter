@@ -241,6 +241,7 @@ class MicroscopyImageDataset:
         yolo_data: str | Path | None = None,
         split: dict[str, object] | None = None,
         annotation_classes: dict[int, str] | None = None,
+        preprocessing: dict[str, object] | None = None,
     ) -> Path:
         """Persist a selected dataset definition for reproducible training.
 
@@ -263,6 +264,7 @@ class MicroscopyImageDataset:
             "split": split or {},
             "annotation_classes": annotation_classes or {},
             "records": [record.metadata() for record in self.records],
+            "preprocessing": preprocessing or {},
         }
         if data_path and data_path.exists():
             from annotation_cycle import write_info

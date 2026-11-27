@@ -62,7 +62,8 @@ class TestComparison(unittest.TestCase):
         args=self.comparison_args()
         path=Path(args.reviewed_training_report)
         original=json.loads(path.read_text())
-        for field,value in (('convergence',{'settings':{'patience':5}}),('feature_dropout',{'rate':.2})):
+        for field,value in (('convergence',{'settings':{'patience':5}}),('feature_dropout',{'rate':.2}),
+                            ('classification_loss',{'name':'focal'})):
             path.write_text(json.dumps(dict(original,**{field:value})))
             with self.assertRaisesRegex(ValueError,'Protocol differs:'):
                 compare(args)

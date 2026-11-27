@@ -46,11 +46,13 @@ def main():
     py=[sys.executable]
     run(py+['build_dataset.py','--name','loop-v1','--raw-root',root/'raw',
         '--output-dir',root/'v1','--dataset-info',root/'v1.json',
+        '--crop-size','1024',
         '--val-samples','p1-1g2-09','--test-samples','p1-1e3-13','--val-split','0','--test-split','0'],'build')
     for version in ('v1',):
         run(py+['annotation_cycle.py','qc','--dataset',root/(version+'.json'),'--output',root/('qc-'+version+'.json')],'qc-'+version)
     def train(version):
         run(py+['train_yolo.py','--dataset',root/(version+'.json'),'--annotated-only',
+            '--downsample','--mask-ratio','4','--spatial-augmentation',
             '--model','yolov8s-seg.pt','--notebook-protocol','--epochs','1','--img-size','320',
             '--batch-size','2','--workers','0','--seed','42','--device','0',
             '--run-dir',root/'training','--output',root/('model-'+version+'.pt')],'train-'+version)
@@ -141,6 +143,7 @@ def main():
     train('v2')
     for version in ('v1','v2'):
         run(py+['train_yolo.py','--dataset',root/(version+'.json'),'--annotated-only','--evaluate',
+            '--downsample','--mask-ratio','4',
             '--eval-split','test','--model',root/('model-'+version+'.pt'),'--img-size','320',
             '--batch-size','2','--workers','0','--seed','42','--device','0','--run-dir',root/'evaluation'],'eval-'+version)
     export('v2','reannotation')

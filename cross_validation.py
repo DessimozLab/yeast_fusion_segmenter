@@ -84,12 +84,39 @@ def build_run_dataset(source, root, config, plan, output):
     return info_path
 
 
+def class_coverage(reports):
+    """Keep absent evaluation classes distinct from valid zero scores and unseen training classes."""
+    rows = []
+    for index,report in enumerate(reports):
+        training = report['training'].get('training_class_support')
+        for split in ('val','test'):
+            classes = {row['class_id']:row for row in report[split].get('per_class_metrics',[])}
+            for class_id,name in enumerate(CLASSES):
+                row = classes.get(class_id,{})
+                support = row.get('labelled_instances')
+                present = support > 0 if support is not None else bool(row.get('mask') or row.get('box'))
+                train_count = training[class_id] if training is not None else None
+                state = ('absent_in_evaluation' if not present else 'unseen_in_training' if train_count==0
+                         else 'unknown_training_support' if train_count is None else 'seen_in_training')
+                rows.append({'run':report.get('run',index+1),'seed':report.get('seed'),
+                             'split':split,'class_id':class_id,'class':name,
+                             'training_instances':train_count,'evaluation_instances':support,
+                             'evaluable':present,'status':state,
+                             'box':row.get('box') if present else None,
+                             'mask':row.get('mask') if present else None})
+    return rows
+
+
 def summarize_runs(reports, output, method='repeated acquisition-grouped holdout within original training split'):
     """Plot sample SD across repeated runs, not biological confidence intervals."""
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     output = Path(output)
+    coverage = class_coverage(reports)
+    with (output/'class_support.csv').open('w',newline='') as stream:
+        writer = csv.DictWriter(stream,fieldnames=[key for key in coverage[0] if key not in ('box','mask')],extrasaction='ignore')
+        writer.writeheader(); writer.writerows(coverage)
     rows = []
     for split in ('val', 'test'):
         keys = sorted({key for report in reports for key in report[split]['metrics'] if key.startswith('metrics/')})
@@ -118,11 +145,15 @@ def summarize_runs(reports, output, method='repeated acquisition-grouped holdout
     figure, ax = plt.subplots(figsize=(10, 5), layout='constrained')
     for split, shift in (('val', -0.08), ('test', 0.08)):
         for class_id, name in enumerate(CLASSES):
-            values = [row['mask']['mAP50_95'] for report in reports
-                      for row in report[split]['per_class_metrics'] if row['class_id']==class_id and row['mask'] is not None]
+            class_rows = [row for row in coverage if row['split']==split and row['class_id']==class_id]
+            values = [float(row['mask']['mAP50_95']) for row in class_rows if row['evaluable'] and row['mask'] is not None]
+            if not all(math.isfinite(value) for value in values):
+                raise ValueError(f'Nonfinite per-class CV metric: {split}/{name}')
             row = {'split':split, 'class_id':class_id, 'class':name, 'n':len(values),
                    'mean':statistics.mean(values) if values else None,
-                   'std':statistics.stdev(values) if len(values)>1 else None}
+                   'std':statistics.stdev(values) if len(values)>1 else None,
+                   'missing_evaluation_runs':sum(not item['evaluable'] for item in class_rows),
+                   'unseen_in_training_runs':sum(item['evaluable'] and item['training_instances']==0 for item in class_rows)}
             per_class.append(row)
             if values:
                 ax.errorbar(class_id+shift, row['mean'], yerr=row['std'], fmt='o', capsize=4,
@@ -133,6 +164,7 @@ def summarize_runs(reports, output, method='repeated acquisition-grouped holdout
     result = {'method':method,
               'error_bars':'sample standard deviation; correlated repeats, not confidence intervals',
               'metrics':rows, 'per_class_mask_ap':per_class, 'runs':reports,
+              'class_coverage':coverage,
               'all_converged':all(report['training']['convergence']['converged'] for report in reports)}
     atomic_text(output/'summary.json', json.dumps(result, indent=2)+'\n')
     text = '# Repeated training report\n\n'+result['method']+'.\n\n'
@@ -140,6 +172,9 @@ def summarize_runs(reports, output, method='repeated acquisition-grouped holdout
     text += f"All runs converged: {result['all_converged']}. Epoch-capped runs are not evidence of convergence.\n\n"
     text += '| Split | Metric | Mean | SD | Runs |\n| --- | --- | ---: | ---: | ---: |\n'
     text += ''.join(f"| {r['split']} | {r['metric']} | {r['mean']:.6f} | {r['std']:.6f} | {r['n']} |\n" for r in rows)
+    text += '\n## Class coverage\n\nAbsent evaluation classes are null, not zero. Unseen training classes remain evaluable if held-out labels exist.\n\n'
+    text += '| Split | Class | Valid AP runs | Missing in evaluation | Evaluated but unseen in training |\n| --- | --- | ---: | ---: | ---: |\n'
+    text += ''.join(f"| {r['split']} | {r['class']} | {r['n']} | {r['missing_evaluation_runs']} | {r['unseen_in_training_runs']} |\n" for r in per_class)
     text += '\n![Aggregate metrics](metrics_error_bars.png)\n\n![Phenotype metrics](per_class_error_bars.png)\n'
     atomic_text(output/'report.md', text)
     return result
@@ -176,18 +211,46 @@ def cross_validate(args):
     manifest = {'source_dataset': str(Path(args.dataset).resolve()), 'source_sha256':digest(args.dataset),
                 'base_seed':args.seed, 'runs':plans, 'frozen_holdouts':[
                     row for row in info['prepared_images'] if row['role'] in ('val', 'test')]}
+    manifest['classification_arms'] = ['bce','focal'] if args.compare_focal else ['focal' if args.focal_loss else 'bce']
+    manifest['focal_parameters'] = {'gamma':args.focal_gamma,'alpha':args.focal_alpha}
+    print(f"CV: {len(plans)} acquisition splits × {len(manifest['classification_arms'])} loss arms = "
+          f"{len(plans)*len(manifest['classification_arms'])} fresh training runs",flush=True)
     atomic_text(output/'plan.json', json.dumps(manifest, indent=2)+'\n')
     reports = []
+    paired = []
+    arms = {'bce':[],'focal':[]}
     for plan in plans:
         if digest(args.dataset) != manifest['source_sha256']:
             raise ValueError('Source dataset manifest changed during CV')
         run_dir = output/f"run-{plan['run']:02d}"
         run_dir.mkdir()
         dataset = build_run_dataset(info, root, config, plan, run_dir/'dataset')
-        report = train_and_evaluate(args, run_dir, dataset, plan['seed'])
-        report['run'] = plan['run']
-        reports.append(report)
+        if args.compare_focal:
+            pair = {'run':plan['run'],'seed':plan['seed']}
+            for name in arms:
+                variant = copy.copy(args)
+                variant.focal_loss = name=='focal'
+                variant_dir = run_dir/name
+                variant_dir.mkdir()
+                report = train_and_evaluate(variant,variant_dir,dataset,plan['seed'])
+                report['run'] = plan['run']
+                arms[name].append(report)
+                pair[name] = report
+                reports.append(report)
+                atomic_text(output/'completed_runs.json',json.dumps(reports,indent=2)+'\n')
+            paired.append(pair)
+        else:
+            report = train_and_evaluate(args, run_dir, dataset, plan['seed'])
+            report['run'] = plan['run']
+            reports.append(report)
         atomic_text(output/'completed_runs.json', json.dumps(reports, indent=2)+'\n')
-    summarize_runs(reports, output, method='Repeated acquisition-grouped holdout within original training split; '
-                   'original validation acquisitions excluded and frozen test reused')
+    method = 'Repeated acquisition-grouped holdout within original training split; original validation acquisitions excluded and frozen test reused'
+    if args.compare_focal:
+        from focal_analysis import summarize_comparison
+        for name,arm in arms.items():
+            (output/name).mkdir()
+            summarize_runs(arm,output/name,method=method+'; classification loss: '+name)
+        summarize_comparison(paired,output)
+    else:
+        summarize_runs(reports, output, method=method+'; classification loss: '+manifest['classification_arms'][0])
     print(f'Cross-validation report: {output / "report.md"}')

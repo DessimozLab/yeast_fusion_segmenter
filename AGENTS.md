@@ -76,10 +76,12 @@ instead of globbing raw files in training, annotation, or inference code.
 - Stack frames receive a deterministic `__f0000`-style suffix. If a PNG frame
   is named with this suffix, select its matching HDF5 `T<n>` frame, not the
   first mask frame.
-- `prepare_yolo_data.py --file-format raw` applies the notebook's 1024-pixel
-  crop/pad jointly to the RGB PNG and mask before contour extraction: center
-  crop/pad for CZI, upper-left crop/pad for TIFF. Never crop an image and its
-  mask independently.
+- `prepare_yolo_data.py --file-format raw` now preserves full native XY frames
+  and masks by default. Explicit `--crop-size 1024` applies the legacy notebook
+  crop/pad jointly: centered for CZI, upper-left for TIFF. Never crop them
+  independently. Polygon X is normalized by width and Y by height; square-only
+  tests cannot catch swapped axes. Read [IMAGE_RESOLUTION.md](IMAGE_RESOLUTION.md)
+  before high-resolution runs. Raw sources remain immutable.
 - CZI masks undergo the notebook's deterministic boundary-alignment check
   across original, vertical-flip, horizontal-flip, and 180° orientations. A
   flip is applied only when overlap improves by more than 0.10 and mean edge
@@ -213,13 +215,44 @@ standard YOLO dataset.
 
 ## Training and augmentation
 
-The default CLI uses `yolov8n-seg.pt`, a 1000-epoch safety cap, 1024px images, batch 8,
+The default CLI uses `yolov8n-seg.pt`, a 1000-epoch safety cap, automatic full-frame input size, batch 8,
 device `0`, and four workers. Default training augmentation/hyperparameters in
 `train_yolo.py` are: HSV H/S/V 0.01/0.01/0.01; rotation ±180°; translate 0.1;
 scale 0.1; shear 0.1; vertical/horizontal flips 0.5/0.5; mosaic 0.2; mixup
 0.0; perspective 0.0. Optimizer-related defaults are `lr0=0.001`,
 `lrf=0.0001`, momentum 0.5, weight decay 0.0001, and 3 warmup epochs.
 Override them only with a versioned `--hyp` YAML and document the change.
+
+Those geometric values are now an opt-in preset: default training disables
+rotation/scale/translation/shear, perspective, mosaic/mixup/copy-paste/cutmix
+and multi-scale transforms to retain field edges. Flips and photometric jitter
+remain. Use `--spatial-augmentation` to restore the configured preset;
+`--zoom-augmentation` also opts into destructive spatial augmentation.
+
+For full-resolution work, build a fresh canonical dataset without `--crop-size`;
+do not stretch old 1024px crops and claim recovery of source information. The
+trainer chooses the largest prepared side rounded up to stride 32 (2208 for
+the current mixed native set). `--img-size` below that requires explicit
+`--downsample`; this flag defaults to 1024 when no size is supplied. Ground-truth
+`--mask-ratio 1` is the default; a larger value requires `--downsample` too.
+Report `resolution_policy`, source preprocessing and mask-head resolution
+limits, not just `imgsz`. Neither RGB uint8 PNGs nor YOLO's mask prototypes
+preserve all original 16-bit intensity information or pixel-level boundaries.
+Compiled human corrections cannot be recovered by rebuilding original HDF5 masks.
+`CheckpointedSegmentationLoss` preserves the stock loss and gradients while
+bounding dense target expansion to eight anchors at a time. Keep both train
+and EMA validation on this loss, and exclude it from portable checkpoints.
+Do not replace memory chunking with silent mask/image downsampling. Regression
+tests must compare values and gradients for overlap/non-overlap targets.
+
+CUDA devices are hidden in the workspace sandbox on this workstation. Check
+`nvidia-smi` and execute CUDA 0 jobs in an authorized host context before
+declaring GPU failure. The supported mamba environment was verified on the
+Blackwell GPU with PyTorch 2.8.0+cu128 and `sm_120` kernels. GPU memory is shared:
+start at batch 1, check free VRAM, and never silently reduce resolution after OOM.
+Keep quarantined sources and frozen acquisition IDs unchanged; a native-frame
+test covers different pixels/objects from the old crop and is not a matched
+old-test-set comparison. Inspect complete contour overlays before scientific claims.
 
 All current training uses seed 42 by default, `deterministic=True`, an explicit
 AdamW optimizer and validation-loss `ReduceLROnPlateau`, not fixed linear/cosine
@@ -234,7 +267,79 @@ stopping, scheduling or hyperparameter selection. Only single-device training
 is supported by this loss controller; use CUDA 0. Do not silently fall back to CPU
 for a scientific run if CUDA is unavailable. CPU is appropriate for smoke checks.
 
+### Parameter selection: resolution and loss
+
+Follow the [four-way comparison and runnable commands](README.MD#choose-resolution-and-classification-loss)
+when determining the best settings. No winning configuration is established by
+the native-resolution probe or synthetic focal smoke checks. YOLO's baseline
+cross entropy is sigmoid BCE, not multiclass softmax cross entropy; focal
+reweights classification while preserving box/mask objectives.
+
+- Compare native/BCE, native/focal, downsampled/BCE and downsampled/focal using
+  **one reviewed full-frame version-2 manifest**. Run paired focal CV twice:
+  automatic native size, then `--downsample --img-size 1024`. Keep
+  `--mask-ratio 1` in both. Do not substitute a cropped dataset: that changes
+  the evaluated biological content. Full spatial resolution still uses
+  normalized uint8 RGB and does not preserve all raw intensity information.
+- Budget **40 fresh models** for the default 10 grouped holdouts × two loss
+  arms × two resolutions. Use CUDA 0, seed 42 (runs 42–51), the same stock
+  weight hash, batch size (start at 1), augmentation, optimizer and convergence
+  controls. Preserve all frozen acquisitions, quarantine and compiled labels.
+  Verify matching acquisition memberships/seeds in both plans and source
+  image/label hashes. Do not restart an existing baseline job for this analysis.
+- Predeclare validation mask AP50–95 as the primary criterion, minority-class
+  AP/recall requirements and practical accuracy/resource tolerances. Compare
+  matched runs/classes; report sample SD, valid-pair counts, training/evaluation
+  support and convergence/cap status. Separate unseen-training classes, retain
+  real zero metrics and leave unsupported metrics null. Raw BCE/focal loss
+  magnitudes cannot rank models. Error-bar overlap is not an equivalence test.
+- Each resolution has paired `report.md`, `per_class_effects.csv` and
+  `focal_effect.png`, plus `bce/` and `focal/` summaries/support tables.
+  Cross-resolution comparisons require matching per-run validation reports;
+  the CLI does not produce a combined four-way ranking. Include same-hardware
+  runtime/VRAM observations and favour cheaper settings only when they meet
+  the predefined accuracy and minority requirements.
+- Initially use gamma 2 and omitted alpha; these defaults are not evidence of
+  optimality. Any further gamma/alpha search needs a recorded validation-only
+  plan, matched splits and an explicit additional run budget. Never derive
+  class weights from heldouts. Five native training `dip` instances and zero
+  frozen val/test `dip` instances cannot substantiate test improvement for it.
+- CV currently evaluates test for every candidate; do not use those scores to
+  choose parameters, stopping or LR. This is repeated grouped holdout, not
+  nested CV. The repeatedly inspected CZI test field supports exploratory
+  reporting; independent new acquisition-level test data are needed for a
+  confirmatory claim after tuning. Do not alter the existing frozen holdout.
+- Once parameters are locked, retrain from the stock base on the original full
+  training split, retaining original validation for the loss controller and
+  checkpoint selection. Use a fresh output, then evaluate the frozen labelled
+  test split with matching resolution flags. Do not select a lucky CV fold or
+  resume a prior experiment. Evaluation/inference needs no focal flag.
+
 ### Agent-run CV and dropout analyses
+
+Focal classification is optional: `--focal-loss --focal-gamma 2` retains soft
+targets and YOLO's original elementwise sum/target-score normalization, with
+unchanged box/mask loss. Default BCE remains intact; gamma 0 with no alpha must
+match BCE values and gradients exactly. `--focal-alpha` is optional (one or
+seven explicit values in fixed class order); never derive weights from holdouts.
+Use `--cross-validate --compare-focal` to compare matched objectives: default
+10 splits × 2 arms = 20 fresh runs. Do not also pass `--focal-loss`. Both arms
+share each prepared fold, seed, initialization and non-loss settings; frozen
+holdouts, quarantine and acquisition grouping must remain unchanged. Existing
+running BCE jobs must not be silently changed or restarted.
+
+Inspect per-arm `class_support.csv` and paired `per_class_effects.csv`:
+evaluation-absent classes are null/NA and excluded **pairwise**, never fake zeros.
+A training-absent class with evaluation labels is still evaluated, flagged
+`unseen_in_training`, and summarized separately from seen-training cases.
+Report valid-pair counts for every effect; no SD for a single pair and no
+effect estimate for zero pairs. A frozen test set with no `dip` cannot establish
+a test-set `dip` improvement. Sparse acquisition coverage is not fixed by focal
+loss. Compare AP/recall, not raw BCE/focal loss magnitudes; stop epochs can
+differ under their respective validation objectives. Keep loss helpers out of
+portable checkpoints and apply focal settings consistently to training and EMA.
+See [focal CV instructions](TRAINING_CLI.md#focal-classification-and-paired-cv)
+before budgeting/launching this potentially multi-day study on CUDA 0.
 
 Read [the analysis CLI instructions](TRAINING_CLI.md#cross-validation-analysis)
 before running. Check the environment, validated version-2 contract, class

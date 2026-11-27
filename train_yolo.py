@@ -28,8 +28,14 @@ def parse_args(argv=None):
                         help='Evaluate the pretrained/model checkpoint instead of training')
     parser.add_argument('--eval-split', choices=['train', 'val', 'test'], default='test',
                         help='Dataset split to evaluate with --evaluate (default: test)')
-    parser.add_argument('--img-size', type=int, default=1024, 
-                        help='Input image size (default: 1024)')
+    parser.add_argument('--img-size', type=int, default=None,
+                        help='YOLO input size; default is the largest prepared image dimension, rounded to stride 32')
+    parser.add_argument('--downsample', action='store_true',
+                        help='Permit input reduction to --img-size (1024 if omitted); disabled by default')
+    parser.add_argument('--mask-ratio', type=int, default=1,
+                        help='Ground-truth mask rasterization ratio (default: 1; >1 requires --downsample)')
+    parser.add_argument('--spatial-augmentation', action='store_true',
+                        help='Opt in to rotations/scale/translation/mosaic that may crop or resample training views')
     
     # Model arguments
     parser.add_argument('--model', type=str, default='yolov8n-seg.pt', 
@@ -71,8 +77,30 @@ def parse_args(argv=None):
     parser.add_argument('--sweep-output', help='New directory for dropout analysis artifacts')
     parser.add_argument('--feature-dropout', type=float, default=0.0,
                         help='Training-only Dropout2d after backbone SPPF (default: 0, disabled)')
+    parser.add_argument('--focal-loss', action='store_true', help='Replace classification BCE with elementwise sigmoid focal loss')
+    parser.add_argument('--focal-gamma', type=float, default=2.0, help='Nonnegative focal focusing exponent (default: 2)')
+    parser.add_argument('--focal-alpha', nargs='+', type=float,
+                        help='Optional positive/negative balancing alpha: one value or seven in fixed class order')
+    parser.add_argument('--compare-focal', action='store_true',
+                        help='With --cross-validate, train matched BCE and focal arms for every run (20 models by default)')
     
     args = parser.parse_args(argv)
+    import math
+    if not math.isfinite(args.focal_gamma) or args.focal_gamma < 0:
+        parser.error('--focal-gamma must be finite and nonnegative')
+    if args.focal_alpha is not None and (len(args.focal_alpha) not in (1,7) or
+            any(not math.isfinite(value) or not 0 <= value <= 1 for value in args.focal_alpha)):
+        parser.error('--focal-alpha requires one or seven finite values in [0,1]')
+    if args.compare_focal and (not args.cross_validate or args.focal_loss):
+        parser.error('--compare-focal requires --cross-validate; omit --focal-loss because both arms are included')
+    if args.focal_alpha is not None and not (args.focal_loss or args.compare_focal):
+        parser.error('--focal-alpha requires --focal-loss or --compare-focal')
+    if args.evaluate and args.focal_loss:
+        parser.error('--focal-loss changes training only; evaluate the saved checkpoint without this flag')
+    if args.img_size is not None and args.img_size < 1:
+        parser.error('--img-size must be positive')
+    if args.mask_ratio < 1 or (args.mask_ratio > 1 and not args.downsample):
+        parser.error('--mask-ratio >1 requires explicit --downsample')
     if (args.lr_patience < 0 or args.convergence_patience < 1 or not 0 < args.lr_factor < 1
             or not 0 < args.min_lr or args.seed < 0 or (args.epochs is not None and args.epochs < 1)):
         parser.error('Invalid convergence settings, seed or epoch cap')
@@ -126,9 +154,10 @@ class LossPlateau:
 
 class ConvergingSegmentationTrainer(SegmentationTrainer):
     """Keep Ultralytics warmup/checkpoints, replacing its fixed LR decay and mAP stopper."""
-    def __init__(self, *args, convergence_settings, feature_dropout=0.0, **kwargs):
+    def __init__(self, *args, convergence_settings, feature_dropout=0.0, classification_loss=None, **kwargs):
         self.convergence_settings = convergence_settings
         self.feature_dropout = feature_dropout
+        self.classification_loss = classification_loss or {}
         super().__init__(*args, **kwargs)
 
     def get_model(self, cfg=None, weights=None, verbose=True):
@@ -137,6 +166,26 @@ class ConvergingSegmentationTrainer(SegmentationTrainer):
             from dropout_analysis import add_feature_dropout
             add_feature_dropout(model, self.feature_dropout)
         return model
+
+    def _setup_train(self):
+        super()._setup_train()
+        import json
+        from annotation_cycle import atomic_text
+        from segmentation_loss import CheckpointedSegmentationLoss
+        from ultralytics.utils.torch_utils import unwrap_model
+        atomic_text(Path(self.save_dir)/'classification_loss.json',json.dumps(self.classification_loss,indent=2)+'\n')
+        for model in (unwrap_model(self.model), self.ema.ema):
+            model.criterion = CheckpointedSegmentationLoss(model, **self.classification_loss)
+
+    def save_model(self):
+        # Keep training-only loss helpers out of portable inference checkpoints.
+        model = self.ema.ema
+        criterion = model.criterion
+        del model.criterion
+        try:
+            return super().save_model()
+        finally:
+            model.criterion = criterion
 
     def _setup_scheduler(self):
         import torch
@@ -265,6 +314,56 @@ def validate_dataset(data_yaml):
     return data_config
 
 
+def resolve_resolution(args, data_yaml):
+    """Inspect prepared data only; a small imgsz must never silently shrink input images."""
+    import math
+    from PIL import Image
+    from ultralytics.data.utils import check_det_dataset
+    path = Path(data_yaml).resolve()
+    config = check_det_dataset(str(path), autodownload=False)
+    root = Path(config['path'])
+    images = set()
+    for split in ('train','val','test'):
+        values = config.get(split) or []
+        for value in values if isinstance(values,list) else [values]:
+            source = root / value
+            if source.is_dir():
+                images.update(p.resolve() for p in source.rglob('*') if p.suffix.lower() in ('.png','.jpg','.jpeg','.tif','.tiff'))
+            elif source.is_file():
+                for line in source.read_text().splitlines():
+                    if line.strip():
+                        image = Path(line.strip())
+                        images.add((source.parent/image).resolve() if line.strip().startswith('./') else image.resolve())
+            else:
+                raise ValueError(f'Dataset split is unavailable: {source}')
+    if not images:
+        raise ValueError('No prepared images available for resolution selection')
+    shapes = {}
+    for image in sorted(images):
+        with Image.open(image) as frame:
+            shapes[str(image)] = list(frame.size)
+    native_max = max(max(size) for size in shapes.values())
+    requested = args.img_size if args.img_size is not None else (1024 if args.downsample else native_max)
+    effective = math.ceil(requested/32)*32
+    if not args.downsample and effective < native_max:
+        raise ValueError(f'--img-size {requested} would downsample {native_max}px inputs; '
+                         'omit --img-size for full resolution or explicitly pass --downsample')
+    args.img_size = effective
+    args.resolution_policy = {'allow_downsampling':args.downsample, 'native_max_side':native_max,
+                              'imgsz':effective, 'mask_ratio':args.mask_ratio, 'prepared_image_sizes':shapes,
+                              'spatial_augmentation':args.spatial_augmentation or args.zoom_augmentation}
+    if args.dataset:
+        from image_dataset import MicroscopyImageDataset
+        info = MicroscopyImageDataset.load_dataset_info(args.dataset)
+        args.resolution_policy['source_preprocessing'] = info.get('preprocessing', {})
+        if not info.get('preprocessing') or info['preprocessing'].get('crop_size') is not None:
+            logger.warning('Prepared data has legacy/unknown cropping; native training cannot recover discarded raw pixels. '
+                           'Build a fresh full-frame dataset if appropriate; never discard compiled human corrections.')
+    logger.info('Resolution policy: native maximum %s px; YOLO imgsz=%s; downsampling allowed=%s',
+                native_max,effective,args.downsample)
+    return args.resolution_policy
+
+
 def annotated_only_yaml(data_yaml: str) -> str:
     """Create a YOLO YAML whose splits contain only non-empty label files.
 
@@ -342,6 +441,7 @@ def train_model(args):
 
     # Validate and load dataset configuration
     data_config = validate_dataset(data_path)
+    resolve_resolution(args, data_path)
     
     # Load hyperparameters
     hyp = load_hyperparameters(args.hyp, notebook_protocol=args.notebook_protocol)
@@ -352,6 +452,11 @@ def train_model(args):
         hyp = dict(hyp)
         hyp.update({'scale': 0.5, 'translate': 0.2})
         logger.info("Using zoom/crop augmentation: scale=0.5, translate=0.2")
+    if not (args.spatial_augmentation or args.zoom_augmentation):
+        # Keep all field edges in ordinary training views; flips remain pixel-preserving.
+        hyp.update({key:0.0 for key in ('degrees','translate','scale','shear','perspective',
+                                       'mosaic','mixup','copy_paste','cutmix','multi_scale')})
+        logger.info('Full-field training: crop/resampling augmentations disabled; use --spatial-augmentation to opt in')
     if args.notebook_protocol:
         # These are the final training settings in the notebook. ``None``
         # distinguishes an omitted option from an explicit CLI override.
@@ -373,7 +478,9 @@ def train_model(args):
     if hyp.get('lr0', 0.001) < args.min_lr:
         raise ValueError('--min-lr must not exceed the initial learning rate')
     forbidden = {'seed', 'deterministic', 'patience', 'val', 'resume', 'time', 'trainer',
-                 'epochs', 'device', 'data', 'save', 'fraction', 'single_cls', 'classes', 'cos_lr', 'dropout'} & hyp.keys()
+                 'epochs', 'device', 'data', 'save', 'fraction', 'single_cls', 'classes', 'cos_lr', 'dropout',
+                 'imgsz', 'mask_ratio'} & hyp.keys()
+    forbidden |= {'focal_loss','focal_gamma','focal_alpha','fl_gamma'} & hyp.keys()
     if forbidden:
         raise ValueError('Use CLI controls, not --hyp, for: ' + ', '.join(sorted(forbidden)))
     # Auto optimizer overrides lr0, defeating a reproducible plateau protocol.
@@ -382,7 +489,9 @@ def train_model(args):
         raise ValueError('Select an explicit optimizer in --hyp, not auto')
     from functools import partial
     trainer = partial(ConvergingSegmentationTrainer, convergence_settings=settings,
-                      feature_dropout=args.feature_dropout)
+                      feature_dropout=args.feature_dropout,
+                      classification_loss={'focal_loss':args.focal_loss,
+                                           'focal_gamma':args.focal_gamma, 'focal_alpha':args.focal_alpha})
 
     # Initialize the model
     logger.info(f"Loading model: {args.model}")
@@ -408,6 +517,7 @@ def train_model(args):
         deterministic=True,
         patience=0,
         val=True,
+        mask_ratio=args.mask_ratio,
         **hyp
     )
     
@@ -432,6 +542,7 @@ def evaluate_model(args):
         raise FileNotFoundError(f"Model not found: {args.model}")
     data_path = resolve_data_path(args)
     validate_dataset(data_path)
+    resolve_resolution(args, data_path)
     model = YOLO(args.model)
     from annotation_cycle import CLASSES
     if model.task != 'segment' or tuple(model.names[i] for i in range(len(model.names))) != CLASSES:
@@ -449,6 +560,7 @@ def evaluate_model(args):
         batch=args.batch_size if args.batch_size is not None else 8, device=args.device,
         workers=args.workers if args.workers is not None else 4, seed=args.seed,
         deterministic=True,
+        mask_ratio=args.mask_ratio,
         project=str(Path(args.run_dir).resolve()) if args.run_dir else 'yolo_evaluation', name=Path(args.model).stem, exist_ok=False,
     )
     validator = captured['validator']
@@ -473,6 +585,14 @@ def write_run_report(args, results, save_dir, effective_args):
               'effective_arguments': vars(effective_args),
               'versions': {'python': platform.python_version(), 'torch': torch.__version__,
                            'ultralytics': ultralytics.__version__}}
+    report['resolution_policy'] = getattr(args, 'resolution_policy', None)
+    if not args.evaluate:
+        report['classification_loss'] = {'name':'focal' if args.focal_loss else 'bce',
+                                         'gamma':args.focal_gamma if args.focal_loss else 0.0,
+                                         'alpha':args.focal_alpha if args.focal_loss else None,
+                                         'reduction':'elementwise, then original YOLO sum/target_scores_sum'}
+        report['mask_loss'] = {'implementation':'checkpointed anchor chunks', 'anchor_chunk_size':8,
+                               'objective':'unchanged Ultralytics mask objective; no extra target downsampling'}
     convergence_path = Path(save_dir) / 'convergence.json'
     if not args.evaluate and convergence_path.exists():
         report['convergence'] = json.loads(convergence_path.read_text())
@@ -490,7 +610,7 @@ def write_run_report(args, results, save_dir, effective_args):
         for class_id,name in enumerate(CLASSES):
             support=int(results.nt_per_class[class_id]) if class_id<len(results.nt_per_class) else 0
             row={'class_id':class_id,'class':name,'labelled_instances':support,'box':None,'mask':None}
-            if class_id in indices:
+            if support > 0 and class_id in indices:
                 values=results.class_result(indices[class_id])
                 keys=('precision','recall','mAP50','mAP50_95')
                 row['box']=dict(zip(keys,map(float,values[:4])))
@@ -501,6 +621,17 @@ def write_run_report(args, results, save_dir, effective_args):
         from image_dataset import MicroscopyImageDataset
         info = MicroscopyImageDataset.load_dataset_info(args.dataset)
         report['split_inventory'] = info.get('prepared_images', [])
+        from annotation_cycle import load_prepared, image_entries, CLASSES
+        _, root, _ = load_prepared(args.dataset)
+        counts = [0]*len(CLASSES)
+        for name,(split,_,_) in image_entries(info,root).items():
+            if split != 'train':
+                continue
+            label = root/'train/labels'/Path(name).with_suffix('.txt').name
+            for line in label.read_text().splitlines():
+                if line.strip():
+                    counts[int(line.split()[0])] += 1
+        report['training_class_support'] = counts
     atomic_text(Path(save_dir) / 'protocol_metrics.json', json.dumps(report, indent=2, default=str)+'\n')
 
 def main(argv=None):

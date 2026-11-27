@@ -16,6 +16,12 @@ annotation, and the browser label editor.
 The tool fails on malformed or ambiguous names instead of guessing an
 image/mask pairing.
 
+Full native XY frames are now the default: no crop or spatial downsampling.
+Use `--crop-size 1024` only for the explicit legacy paired crop/pad. Dataset
+JSON records the preprocessing policy; `--resume` rejects changed or unknown
+geometry. See [the resolution audit](IMAGE_RESOLUTION.md). Rebuild to a new
+version, never over compiled human corrections or existing frozen holdouts.
+
 ## Build a dataset
 
 ```bash

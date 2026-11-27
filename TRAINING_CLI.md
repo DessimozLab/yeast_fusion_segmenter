@@ -64,6 +64,54 @@ CUDA_VISIBLE_DEVICES=0 python train_yolo.py \
   artifacts remain in `runs/segment/`.
 - `--hyp`: optional YAML override for augmentation and optimizer settings.
 
+## Full-frame training and explicit downsampling
+
+The new default is the largest **prepared** image dimension, rounded up to
+stride 32, not a fixed 1024. Canonical builds keep full frames unless an
+explicit `--crop-size` is requested. Existing cropped datasets remain cropped;
+increasing training size cannot restore missing pixels. The current mixed
+native dataset resolves to 2208. See [the audit](IMAGE_RESOLUTION.md) for
+source dimensions, raw intensity limitations and the full build/train protocol.
+
+```bash
+# Full-frame inputs; automatic size, no spatial downsampling.
+CUDA_VISIBLE_DEVICES=0 python train_yolo.py \
+  --dataset data/dataset_info/all_images_native_20261127.json --annotated-only \
+  --model yolov8s-seg.pt --batch-size 1 --workers 2 --seed 42 --device 0 \
+  --output models/native_full_field_v1.pt
+
+# Explicit smaller input: retain full field of view, but reduce spatial detail.
+CUDA_VISIBLE_DEVICES=0 python train_yolo.py \
+  --dataset data/dataset_info/all_images_native_20261127.json --annotated-only \
+  --downsample --img-size 1024 --model yolov8s-seg.pt --batch-size 1 \
+  --seed 42 --device 0 --output models/native_downsample1024_v1.pt
+```
+
+Downsampling is disabled by default; a too-small `--img-size` is rejected rather
+than silently shrinking input. With `--downsample` and no size, the target is
+1024. Header inspection covers all prepared splits (including text-file image
+lists). Smaller images may be upsampled by YOLO to the common input canvas.
+The run report records every prepared size and the effective resolution policy.
+Ground-truth `--mask-ratio` defaults to 1; a larger ratio also requires explicit
+`--downsample`. The network's lower-resolution mask-prototype head is unchanged.
+The stock mask objective is computed in checkpointed eight-anchor chunks to
+bound memory at native target resolution; no pixels, instances or loss terms
+are dropped. The helper is training-only and is not serialized into checkpoints.
+
+Rotations, scale/translation/shear, mosaic/mixup/copy-paste, and multi-scale
+views are disabled by default so they do not discard borders or reduce detail.
+Existing flips/photometric jitter remain. `--spatial-augmentation` restores the
+configured notebook/default augmentation preset; `--zoom-augmentation` is an
+explicit crop/resampling opt-in. This supersedes older augmentation-default
+descriptions below. Versioned `--hyp` files cannot bypass the input/mask-size
+controls with `imgsz` or `mask_ratio`. These defaults apply to CV and dropout
+sweeps too. Matched comparisons must use identical geometry and mask ratios.
+
+Use a new model/output name, start with batch 1, and do not silently downsample
+after CUDA OOM. Whole-field annotation completeness must be reviewed; native
+HDF5 labels are not new biological sign-off. Previously frozen datasets and
+compiled manual corrections must remain untouched.
+
 ## Seeded training to convergence
 
 All training uses `--seed 42` by default and `deterministic=True`. Each run
@@ -161,6 +209,101 @@ Error bars are **sample standard deviation between runs**, not confidence
 intervals. Repeated splits overlap, and test measurements reuse the same fields;
 ten runs are not ten independent biological samples. Missing-class AP is null,
 not invented as zero. Do not choose a model or tune hyperparameters on test AP.
+
+## Focal classification and paired CV
+
+Classification defaults to ordinary BCE. `--focal-loss` enables elementwise
+sigmoid focal BCE **only for phenotype classification**; box/DFL losses and the
+checkpointed native-resolution mask objective stay unchanged. YOLO's soft
+quality targets, original sum/target-score normalization and seven-class order
+are preserved. The helper is applied to both training and EMA validation loss,
+and is removed from inference checkpoints just like the mask-loss helper.
+
+```bash
+# One fresh focal iteration; default gamma 2, no alpha balancing.
+CUDA_VISIBLE_DEVICES=0 python train_yolo.py \
+  --dataset data/dataset_info/all_images_native_20261127.json --annotated-only \
+  --focal-loss --focal-gamma 2 --model yolov8s-seg.pt --batch-size 1 \
+  --device 0 --seed 42 --output models/native_focal_v1.pt
+
+# Matched BCE versus focal: 10 acquisition splits × 2 arms = 20 fresh models.
+CUDA_VISIBLE_DEVICES=0 python train_yolo.py \
+  --dataset data/dataset_info/all_images_native_20261127.json \
+  --cross-validate --compare-focal --cv-runs 10 --cv-val-fraction 0.2 \
+  --focal-gamma 2 --model yolov8s-seg.pt --batch-size 1 --workers 2 \
+  --device 0 --seed 42 --cv-output data/derived/cv_focal_native_v1
+```
+
+Do not add `--focal-loss` to the paired command: `--compare-focal` already
+includes both objectives. For focal-only CV, use `--cross-validate --focal-loss`
+instead. Standard CV still trains ten models of the chosen objective by default;
+the comparison flag explicitly doubles that budget. Native-resolution studies
+can take days across 20 models; do not launch another full study over an already
+busy CUDA 0 job without checking resources. No existing run is changed or resumed.
+
+`--focal-gamma` must be finite and nonnegative (default 2). Gamma zero **without
+alpha** is exactly BCE, including its gradient and normalization, and is a
+useful control. Optional `--focal-alpha` accepts one scalar or seven values in
+fixed `f h lmcf lmsgfp lsgfp dip d2` order, each in `[0,1]`. Its balancing
+factor is `target*alpha + (1-target)*(1-alpha)`; scalar 0.5 still halves the
+classification term and is not equivalent to omitting alpha. For example,
+`--focal-alpha 0.25 0.25 0.25 0.25 0.25 0.75 0.25` is an **illustrative**
+positive/negative balance, not a validated recommendation. Values are explicit;
+no weights are estimated from held-out labels. Focal gamma/alpha belong on the
+CLI, not an Ultralytics `--hyp` field or the old YOLOv5 `fl_gamma` option.
+The run directory's `classification_loss.json` records these training controls
+at startup; final `protocol_metrics.json` also records the effective objective.
+
+The focusing factor uses soft-target agreement
+`target*sigmoid(logit) + (1-target)*(1-sigmoid(logit))`, not rounded targets.
+It is clamped at machine epsilon for finite fractional-gamma gradients at
+saturated logits; mixed-precision probabilities are computed in float32.
+Focal loss prioritizes hard examples, not automatically rare classes, and may
+emphasize annotation errors. Choose gamma/alpha using validation, never test.
+Raw BCE and focal loss magnitudes are not directly comparable; use AP/recall
+and report each run's objective-specific convergence status and epoch count.
+
+### Missing classes are reported, not concealed
+
+The paired mode builds each fold once and trains both arms on identical data,
+seeds, pretrained initialization, augmentation, image/mask resolution and
+convergence settings. Original validation acquisitions stay excluded from CV;
+frozen test/pool roles and quarantine remain unchanged. No stratification or
+splitting sibling frames is used to force rare classes into every fold.
+
+Every new report includes seven `training_class_support` counts and all seven
+evaluation supports. Per-arm `class_support.csv` distinguishes:
+
+- `absent_in_evaluation`: zero held-out ground-truth instances; AP/recall are
+  undefined and excluded, **never inserted as zero**.
+- `unseen_in_training`: held-out examples exist but training count is zero;
+  genuine evaluation metrics, including zeros, remain in the report.
+- `seen_in_training`: the class has examples in both training and evaluation.
+
+The top-level comparison uses **matched evaluable pairs** only for each class
+and metric. It reports `n_pairs`, missing-evaluation runs and unseen-training
+counts, with separate seen/unseen-training strata. With no valid pairs the
+effect is null/`NA`; with one pair, the mean is shown but SD is undefined.
+All paired effect error bars are sample SD of focal-minus-BCE differences,
+not confidence intervals or independent biological replicates. A class absent
+from the frozen test set has no test effect estimate, even if CV validation
+sometimes contains it. If all class examples occur in one acquisition,
+evaluating that acquisition necessarily means the class is unseen in training.
+Additional independent fields are needed to resolve this limitation.
+
+Each `run-XX/dataset.json` is shared by
+`run-XX/{bce,focal}/checkpoint.pt`, `training/` and `evaluation/` artifacts.
+Top-level `report.md`, `summary.json`, `metrics.csv`, `per_class_effects.csv`
+and `focal_effect.png` show paired effects. `bce/` and `focal/` contain the
+usual per-arm summaries/plots and class-support CSVs. Report guards reject
+unmatched seeds, protocols, source hashes, checkpoint lineage or support counts.
+An annotation-quality comparison made with `compare_annotation_models.py`
+instead rejects different classification objectives, so loss changes cannot
+masquerade as improvements from manual review.
+
+Evaluate/annotate a focal-trained checkpoint through the existing CLI without
+`--focal-loss`; the saved weights already encode its training. This experiment
+does not change inference or the biological annotation contract.
 
 ## Separate dropout-sweep analysis
 

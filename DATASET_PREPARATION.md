@@ -49,10 +49,13 @@ The annotation conversion preserves the seven classes from
 must be respected.** Older three-class datasets have collapsed lysis
 phenotypes and must be rebuilt before training or evaluation.
 
-For raw datasets, the builder applies the notebook's paired 1024px crop/pad
-to both the converted RGB image and its HDF5 mask before extracting contours:
-CZI uses center crop/pad, while TIFF uses upper-left crop/pad. Cropping an
-image and its mask differently invalidates spatial labels.
+For raw datasets, the builder now preserves complete native XY frames and masks
+by default. To reproduce the notebook crop, explicitly pass `--crop-size 1024`:
+CZI then uses center crop/pad and TIFF upper-left crop/pad, jointly for image
+and mask. Cropping them differently invalidates spatial labels. See the
+[resolution audit](IMAGE_RESOLUTION.md) for native dimensions, the corrected
+rectangular polygon normalization, downsampling controls, and intensity limits.
+Use new dataset versions; old cropped files cannot regain discarded pixels.
 
 **Orientation is mandatory, too: every image and its paired HDF5 mask must be
 in the same verified orientation.** A vertical or horizontal flip applied to
